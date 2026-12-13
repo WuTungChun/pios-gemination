@@ -45,4 +45,6 @@ jobs:
           GEMINATION_ROTATION_CORE: ${{ github.workspace }}/crates/rotation-core/target/release/rotation-core${{ runner.os == 'Windows' && '.exe' || '' }}
         # Desktop Linux gives each account its own group and umask 002, so a
         # test folder must not rely on umask 022 to keep others from changing it.
-        run: ${{ runner.os == 'Linux' && 'umask 002 &&' || '' }} bun test tests
+        # Windows can spend over five seconds starting a subprocess on busy runners.
+        # Keep explicit per-test limits and the default on macOS and Linux.
+        run: ${{ runner.os == 'Linux' && 'umask 002 &&' || '' }} bun test ${{ runner.os == 'Windows' && '--timeout 30000' || '' }} tests
