@@ -8,41 +8,105 @@ import (
 	"time"
 )
 
-// All overlapping turns share one profile owner. Only the last departure
-// shuts down the browser and releases the cross-process account lease.
+// One profile owner covers overlapping turns and, opt-in, a bounded idle period.
+// A failed turn never leaves a warm batch behind.
 type accountGroup struct {
 	lease  *os.File
 	driver *parallelDriver
 	users  int
+	idle   *time.Timer
+	epoch  uint64
+	dirty  bool
 }
 
 func (g *gateway) joinAccount() (*accountGroup, error) {
 	g.groupMu.Lock()
 	defer g.groupMu.Unlock()
+	if g.groupClosing {
+		return nil, errDriverBusy
+	}
+	if g.group != nil && g.group.users == 0 && g.group.driver != nil && !g.group.driver.reusable() {
+		g.closeAccountLocked()
+	}
+	if g.group != nil && g.group.dirty {
+		return nil, errDriverBusy
+	}
 	if g.group == nil {
 		lease, err := g.driver.acquireAccount()
 		if err != nil {
 			return nil, err
 		}
 		g.group = &accountGroup{lease: lease}
-		if cap(g.active) > 1 {
+		if cap(g.active) > 1 || g.browserIdleTTL > 0 {
 			g.group.driver = &parallelDriver{}
 		}
+	}
+	if g.group.idle != nil {
+		g.group.idle.Stop()
+		g.group.idle = nil
+		g.group.epoch++
+		g.metrics.warmReuse.Add(1)
 	}
 	g.group.users++
 	return g.group, nil
 }
 
-func (g *gateway) leaveAccount() {
+// groupMu protects both the lease and expiry generation. Timer.Stop alone
+// cannot exclude a callback that has already started.
+func (g *gateway) leaveAccount(reusable bool) {
 	g.groupMu.Lock()
 	defer g.groupMu.Unlock()
-	g.group.users--
-	if g.group.users == 0 {
-		if g.group.driver != nil {
-			g.group.driver.close()
+	group := g.group
+	group.users--
+	// Preserve the legacy parallel behavior when warm reuse is disabled.
+	if g.browserIdleTTL > 0 && !reusable {
+		group.dirty = true
+	}
+	if group.users != 0 {
+		return
+	}
+	if g.browserIdleTTL == 0 || group.dirty || g.groupClosing || group.driver == nil || !group.driver.reusable() {
+		g.closeAccountLocked()
+		return
+	}
+	group.epoch++
+	epoch := group.epoch
+	group.idle = time.AfterFunc(g.browserIdleTTL, func() {
+		g.groupMu.Lock()
+		defer g.groupMu.Unlock()
+		if g.group == group && group.users == 0 && group.epoch == epoch {
+			g.closeAccountLocked()
 		}
-		g.group.lease.Close()
-		g.group = nil
+	})
+}
+
+func (g *gateway) closeAccountLocked() {
+	group := g.group
+	if group.idle != nil {
+		group.idle.Stop()
+	}
+	if group.driver != nil {
+		group.driver.close()
+	}
+	group.lease.Close()
+	g.group = nil
+}
+
+// A locally observed cooldown also retires any idle lease immediately.
+func (g *gateway) discardIdleAccount() {
+	g.groupMu.Lock()
+	defer g.groupMu.Unlock()
+	if g.group != nil && g.group.users == 0 {
+		g.closeAccountLocked()
+	}
+}
+
+func (g *gateway) shutdownAccount() {
+	g.groupMu.Lock()
+	defer g.groupMu.Unlock()
+	g.groupClosing = true
+	if g.group != nil && g.group.users == 0 {
+		g.closeAccountLocked()
 	}
 }
 

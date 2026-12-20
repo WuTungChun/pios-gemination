@@ -19,7 +19,8 @@ const first = { id: "1111111111111111", label: "First" };
 const email = "fixture@example.test";
 type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out" | "korean-labelledby-rerender" | "plain-account-link"
   | "native" | "native-overlap" | "native-late" | "native-mismatch" | "native-ambiguous" | "native-disabled" | "native-aria-disabled"
-  | "native-wrong-question" | "native-foreign-response" | "native-stale" | "native-text" | "native-prevent" | "native-replace" | "native-flatten" | "native-hydrate";
+  | "native-wrong-question" | "native-foreign-response" | "native-stale" | "native-text" | "native-prevent" | "native-replace" | "native-flatten" | "native-hydrate"
+  | "saved-other-account";
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -67,15 +68,21 @@ async function expectUnsentControl(launch: { executable: string; profileDir: str
 // and subresources. No test origin/extra flags can be selected by a gateway.
 function interceptLocalPages(screen: Screen = "chat", viewport?: { width: number; height: number }) {
   const events: string[] = [];
+  let activeScreen = screen;
+  const configuredTabs = new WeakSet<ChromiumTab>();
+  const pageBodies = new WeakMap<ChromiumTab, string>();
   const navigate = ChromiumTab.prototype.navigate;
   const intercept = spyOn(ChromiumTab.prototype, "navigate").mockImplementation(async function(this: ChromiumTab, url) {
     const tab = this;
-    const nativeMode = screen === "native" ? "normal" : screen.startsWith("native-") ? screen.slice("native-".length) : undefined;
+    const pageScreen = activeScreen === "saved-other-account"
+      ? new URL(url).pathname.endsWith("/fixture-chat") ? "other account" : "chat"
+      : activeScreen;
+    const nativeMode = pageScreen === "native" ? "normal" : pageScreen.startsWith("native-") ? pageScreen.slice("native-".length) : undefined;
     const body = nativeMode !== undefined ? nativePage(nativeMode)
-      : screen === "other account" ? html.replace(email, "wrong@example.test")
-      : screen === "captcha" ? html.replace('<div id="turns">', '<form id="captcha-form">Verify</form><div id="turns">')
-      : screen === "signed out" ? '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>'
-      : screen === "plain-account-link" ? html.replace(
+      : pageScreen === "other account" ? html.replace(email, "wrong@example.test")
+      : pageScreen === "captcha" ? html.replace('<div id="turns">', '<form id="captcha-form">Verify</form><div id="turns">')
+      : pageScreen === "signed out" ? '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>'
+      : pageScreen === "plain-account-link" ? html.replace(
           `<a class="mavatar-footer-left" aria-label="Google Account: Fixture (${email})" href="https://accounts.google.com/">Fixture account</a>`,
           `<div id="gb" hidden><a role="button" aria-label="Other (other@example.org)" href="https://accounts.google.com/SignOutOptions">Account</a></div>
            <a id="footer" href="https://accounts.google.com/SignOutOptions" aria-labelledby="name tier"
@@ -85,7 +92,7 @@ function interceptLocalPages(screen: Screen = "chat", viewport?: { width: number
              console.log('fixture viewport ' + innerWidth + 'x' + innerHeight + ' header ' + box('#gb a') + ' link ' + box('#footer'));
            </script>`,
         )
-      : screen === "korean-labelledby-rerender" ? html
+      : pageScreen === "korean-labelledby-rerender" ? html
         .replace(
           `<a class="mavatar-footer-left" aria-label="Google Account: Fixture (${email})" href="https://accounts.google.com/">Fixture account</a>`,
           `<a class="mavatar-footer-left" aria-label="Google 계정" aria-labelledby="ogb-name ogb-tier" href="https://accounts.google.com/">Account</a><span id="ogb-name">Google 계정: Fixture (${email})</span><span id="ogb-tier">Ultra</span>`,
@@ -95,24 +102,33 @@ function interceptLocalPages(screen: Screen = "chat", viewport?: { width: number
           "if (fresh) { window.history.pushState({},'',location.pathname + '/fixture-chat'); document.querySelector('#turns').replaceChildren(); showTurn(prompt, reply); }",
         )
       : html;
-    tab.on("Fetch.requestPaused", raw => {
-      const { requestId, resourceType } = z.object({ requestId: z.string(), resourceType: z.string() }).parse(raw);
-      void tab.send("Fetch.fulfillRequest", { requestId, responseCode: 200,
-        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
-        body: Buffer.from(resourceType === "Document" ? body : "").toString("base64"),
-      }).catch(() => {}); // a closed target may cancel the fixture favicon
-    });
-    tab.on("Runtime.consoleAPICalled", raw => {
-      const event = z.object({ args: z.array(z.object({ value: z.unknown().optional() })) }).parse(raw);
-      const line = event.args[0]?.value;
-      if (typeof line === "string" && line.startsWith("fixture ")) events.push(line);
-    });
+    pageBodies.set(tab, body);
+    if (!configuredTabs.has(tab)) {
+      configuredTabs.add(tab);
+      tab.on("Fetch.requestPaused", raw => {
+        const { requestId, resourceType } = z.object({ requestId: z.string(), resourceType: z.string() }).parse(raw);
+        const currentBody = pageBodies.get(tab) ?? "";
+        void tab.send("Fetch.fulfillRequest", { requestId, responseCode: 200,
+          responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+          body: Buffer.from(resourceType === "Document" ? currentBody : "").toString("base64"),
+        }).catch(() => {}); // a closed target may cancel the fixture favicon
+      });
+      tab.on("Runtime.consoleAPICalled", raw => {
+        const event = z.object({ args: z.array(z.object({ value: z.unknown().optional() })) }).parse(raw);
+        const line = event.args[0]?.value;
+        if (typeof line === "string" && line.startsWith("fixture ")) events.push(line);
+      });
+    }
     await tab.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await tab.send("Runtime.enable");
     if (viewport) await tab.send("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: 1, mobile: false });
-    await navigate.call(tab, screen === "sorry" ? "https://www.google.com/sorry/index" : screen === "verification" ? "https://accounts.google.com/signin/challenge" : url);
+    await navigate.call(tab, pageScreen === "sorry" ? "https://www.google.com/sorry/index" : pageScreen === "verification" ? "https://accounts.google.com/signin/challenge" : url);
   });
-  return { events, [Symbol.dispose]: () => intercept.mockRestore() };
+  return {
+    events,
+    setScreen(next: Screen) { activeScreen = next; },
+    [Symbol.dispose]: () => intercept.mockRestore(),
+  };
 }
 
 // The executable is no browser: had the session launched it, the driver would
@@ -185,9 +201,27 @@ for (const kind of kinds) {
       expect(fixture.events.splice(0)).toEqual(["fixture mode " + second.id, "fixture send " + second.id, "fixture mode " + first.id]);
       const followup = new ChromiumSession(launch, email);
       const continuation = { id: "fixture-chat", turns: 1, replyHash: createHash("sha256").update(reply.text).digest("hex") };
-      const final = await runDriver({ ...request, prompt: "tool result", continuation }, AbortSignal.timeout(20_000), followup);
+      let targetCreations = 0;
+      const originalSend = CdpPipe.prototype.send;
+      const tracker = spyOn(CdpPipe.prototype, "send").mockImplementation(function(this: CdpPipe, method, params, sessionId) {
+        if (method === "Target.createTarget") targetCreations++;
+        return originalSend.call(this, method, params, sessionId);
+      });
+      let final;
+      try {
+        final = await runDriver({ ...request, prompt: "tool result", continuation }, AbortSignal.timeout(20_000), followup);
+      } finally {
+        tracker.mockRestore();
+      }
       expect(final).toMatchObject({ text: "Read: tool result", sends: 1, conversation: { id: "fixture-chat", turns: 2 } });
+      expect(targetCreations).toBe(1);
       expect(fixture.events).toEqual(["fixture mode " + second.id, "fixture send " + second.id, "fixture mode " + first.id]);
+      fixture.events.splice(0);
+      fixture.setScreen("saved-other-account");
+      const changedAccount = { id: "fixture-chat", turns: 2, replyHash: createHash("sha256").update(final.text).digest("hex") };
+      await expect(runDriver({ ...request, prompt: "must not send", continuation: changedAccount }, AbortSignal.timeout(20_000),
+        new ChromiumSession(launch, email))).rejects.toThrow("account_mismatch");
+      expect(fixture.events.filter(event => event === "fixture click" || event.startsWith("fixture send "))).toEqual([]);
     } finally { await removeMockCliDir(dir); }
   }, 100_000);
   test.each([

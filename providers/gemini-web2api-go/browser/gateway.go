@@ -30,6 +30,9 @@ type gateway struct {
 	continuationTTL   time.Duration
 	streamKeepalive   time.Duration
 	browserTimeout    time.Duration
+	browserIdleTTL    time.Duration
+	browserTelemetry  bool
+	metrics           runtimeMetrics
 	now               func() time.Time
 	sorryPath         string
 	continuationPath  string
@@ -40,6 +43,7 @@ type gateway struct {
 	sendGate          chan struct{}
 	groupMu           sync.Mutex
 	group             *accountGroup
+	groupClosing      bool
 	// Only hold stateMu for the shared receipts, timings and cooldowns.
 	stateMu            sync.Mutex
 	receipts           continuationCache
@@ -63,13 +67,13 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 	modelsPath := modelsStorePath(settings.traffic.stateDir, scope)
 	slots := max(1, settings.maxConcurrentPerAccount)
 	journal := newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey)))
-	journal.parallel = slots > 1
+	journal.parallel = slots > 1 || settings.browserIdleTTL > 0
 	return &gateway{
 		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits,
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
-		browserTimeout: settings.browserTimeout,
-		sorryPath:      egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
+		browserTimeout: settings.browserTimeout, browserIdleTTL: settings.browserIdleTTL, browserTelemetry: settings.browserTelemetry,
+		sorryPath: egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
 		requests: journal,
 		memory:   newMemoryStore(settings.traffic.stateDir, sha256.Sum256([]byte(apiKey))),
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, slots),
@@ -93,6 +97,7 @@ func (g *gateway) handler() http.Handler {
 			"context_compaction":         mode,
 		})
 	})
+	mux.HandleFunc("GET /v1/runtime-metrics", g.authenticated(g.runtimeMetrics))
 	mux.HandleFunc("GET /v1/models", g.authenticated(g.listModels))
 	mux.HandleFunc("GET /v1/models/{id}", g.authenticated(g.getModel))
 	mux.HandleFunc("GET /v1/capabilities", g.authenticated(g.capabilities))
@@ -184,6 +189,10 @@ func (g *gateway) completeWithParser(
 
 // reserved is used only by the pool after it owns this gateway's active slot.
 func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, request submission, reserved bool) {
+	started := time.Now()
+	stage := "admission"
+	g.metrics.requests.Add(1)
+	defer func() { g.metrics.finish(stage, time.Since(started)) }()
 	webModel, _, listed := g.webModelForSubmission(request)
 	if !listed {
 		writeAPIError(w, modelNotFound)
@@ -219,16 +228,20 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		writeAPIError(w, problem)
 		return
 	}
+	stage = "spacing_or_cooldown"
 	if !g.waitForSend(w, r) {
 		return
 	}
+	stage = "account_lease"
 	group, err := g.joinAccount()
 	if err != nil {
 		refuseRetry(w, 0)
 		writeAPIError(w, browserError(err))
 		return
 	}
-	defer g.leaveAccount()
+	reusable := false
+	defer func() { g.leaveAccount(reusable) }()
+	stage = "continuation_or_prompt"
 	prompt, receipt, compacted, problem := g.selectTurn(request, choice, true)
 	if problem != nil {
 		if problem == browserBusy {
@@ -273,6 +286,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	g.stateMu.Lock()
 	allowResend := group.driver == nil && request.tools.nonce == "" && continuation == nil && g.errorReplies == 0 && !isJournalResponse(w)
 	g.stateMu.Unlock()
+	stage = "dispatch_journal"
 	if err := prepareJournalDispatch(w); err != nil {
 		var spacing *poolDispatchWait
 		if errors.As(err, &spacing) {
@@ -285,21 +299,29 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	}
 	// Journal I/O can take time. A sibling may have recorded a cooldown
 	// since admission. No browser has received this turn yet.
-	if cap(g.active) > 1 && !g.readyToDispatch(w, ctx, reserved) {
+	if group.driver != nil && !g.readyToDispatch(w, ctx, reserved) {
 		if capture, ok := w.(*journalResponseWriter); ok {
 			capture.notSent = true
 		}
 		return
+	}
+	stage = "driver"
+	g.metrics.dispatches.Add(1)
+	if continuation != nil {
+		g.metrics.continuations.Add(1)
 	}
 	// Never repeat a tool request even if the first send has no visible acknowledgement.
 	reply, sse, err := g.runDriverWithKeepalive(ctx, w, request.stream, request.model, continuation != nil, compacted.compactedTurns, driverInput{
 		Prompt:              prompt,
 		TurnNonce:           request.tools.nonce,
 		IncludeConversation: request.trackConversation,
+		IncludeMetrics:      g.browserTelemetry,
 		Continuation:        continuation,
 		AllowResend:         allowResend,
 		Parallel:            group.driver,
+		OnStart:             func() { g.metrics.driverStarts.Add(1) },
 		OnSent: func() {
+			g.metrics.observedSends.Add(1)
 			g.noteSend(g.now())
 			release()
 		},
@@ -310,6 +332,10 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		ListModels:        listModels,
 	}, group.lease, request.protocol())
 	if err == nil {
+		g.metrics.observeBrowser(reply.telemetry)
+		if group.driver == nil {
+			g.metrics.observedSends.Add(uint64(reply.sends))
+		}
 		observeJournalReply(w)
 	} else {
 		observeJournalNoSend(w, err)
@@ -324,6 +350,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	// interval from its exit when it cannot report a verified send.
 	g.noteSend(g.now().Add(-reply.lastSendAge))
 	if g.refuseAfterBrowserCooldown(w, sse, err) {
+		stage = "upstream_cooldown"
 		return
 	}
 	if errors.Is(err, errDriverModelMismatch) {
@@ -343,6 +370,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	// that break a run of consecutive errors across parallel tabs.
 	final := g.recordAnswer(failed, reply.sends > 1)
 	if failed {
+		stage = "upstream_error_reply"
 		final = final || !resendable || isJournalResponse(w)
 		message := "Gemini Web answered with its own error message. Send the request again."
 		if final {
@@ -351,6 +379,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		failTurnResponse(w, sse, final, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", message})
 		return
 	}
+	stage = "reply_validation"
 	parsed, valid := request.tools.parseReply(reply.text)
 	if !valid {
 		failTurnResponse(w, sse, true, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
@@ -394,4 +423,10 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		captureCompletedTurn(r, w, request, msg.Content)
 	}
 	responder.writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)
+	g.metrics.recordToolCalls(len(msg.ToolCalls))
+	if continuation != nil {
+		g.metrics.continued.Add(1)
+	}
+	stage = "completed"
+	reusable = true
 }

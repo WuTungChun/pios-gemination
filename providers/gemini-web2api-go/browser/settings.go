@@ -23,6 +23,9 @@ const (
 	minBrowserTimeout          = 30 * time.Second
 	maxBrowserTimeout          = 30 * time.Minute
 	browserTimeoutEnv          = "GEMINATION_BROWSER_TIMEOUT_MS"
+	browserTelemetryEnv        = "GEMINATION_BROWSER_TELEMETRY"
+	browserIdleTTLEnv          = "GEMINATION_BROWSER_IDLE_TTL"
+	crossTurnTabReuseEnv       = "GEMINATION_DRIVER_CROSS_TURN_CHROMIUM_TAB_REUSE"
 	accountConcurrencyEnv      = "GEMINATION_MAX_CONCURRENT_PER_ACCOUNT"
 	maxPromptBytesEnv          = "GEMINATION_MAX_PROMPT_BYTES"
 	contextCompactionEnv       = "GEMINATION_CONTEXT_COMPACTION"
@@ -51,6 +54,9 @@ type gatewaySettings struct {
 	streamKeepalive         time.Duration
 	browserTimeout          time.Duration
 	maxConcurrentPerAccount int
+	browserIdleTTL          time.Duration
+	browserTelemetry        bool
+	crossTurnTabReuse       bool
 }
 
 // A queued turn may wait for every earlier slot to submit or time out.
@@ -109,7 +115,32 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 		}
 		concurrency = int(n)
 	}
+	idleTTL, err := browserIdleTTLFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
+	if idleTTL > 0 && concurrency != 1 {
+		return gatewaySettings{}, errors.New(browserIdleTTLEnv + " requires one account slot")
+	}
+	reuseTabs, err := crossTurnTabReuseFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
+	if reuseTabs && idleTTL == 0 {
+		return gatewaySettings{}, errors.New(crossTurnTabReuseEnv + " requires " + browserIdleTTLEnv)
+	}
+	var telemetry bool
+	switch strings.TrimSpace(os.Getenv(browserTelemetryEnv)) {
+	case "", "0", "off":
+	case "1":
+		telemetry = true
+	default:
+		return gatewaySettings{}, errors.New(browserTelemetryEnv + " must be 0, off, or 1")
+	}
 	return gatewaySettings{
+		browserTelemetry:        telemetry,
+		browserIdleTTL:          idleTTL,
+		crossTurnTabReuse:       reuseTabs,
 		maxConcurrentPerAccount: concurrency,
 		traffic:                 traffic,
 		limits:                  modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
@@ -119,6 +150,34 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 		streamKeepalive:         keepalive,
 		browserTimeout:          timeout,
 	}, nil
+}
+
+// Warm reuse is deliberately opt-in, bounded, and initially single-slot.
+func browserIdleTTLFromEnv() (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(browserIdleTTLEnv))
+	if value == "" || value == "0" || value == "off" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 5*time.Second || d > 5*time.Minute {
+		return 0, errors.New(browserIdleTTLEnv + " must be off, 0, or a duration from 5s through 5m")
+	}
+	return d, nil
+}
+
+func crossTurnTabReuseFromEnv() (bool, error) {
+	return crossTurnTabReuseValue(os.Getenv)
+}
+
+func crossTurnTabReuseValue(get func(string) string) (bool, error) {
+	switch strings.TrimSpace(get(crossTurnTabReuseEnv)) {
+	case "", "0", "off":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, errors.New(crossTurnTabReuseEnv + " must be 0, off, or 1")
+	}
 }
 
 func browserTimeoutFromEnv() (time.Duration, error) {

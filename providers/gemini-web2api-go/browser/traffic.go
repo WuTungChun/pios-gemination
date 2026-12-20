@@ -208,11 +208,13 @@ func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
 	googleWait, accountWait := g.googleCooldown(), g.errorCooldownUntil.Sub(g.now())
 	g.stateMu.Unlock()
 	if wait := googleWait; wait > 0 {
+		g.discardIdleAccount()
 		refuseRetry(w, wait)
 		writeAPIError(w, googleSorryCooldown)
 		return true
 	}
 	if wait := accountWait; wait > 0 {
+		g.discardIdleAccount()
 		refuseRetry(w, wait)
 		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "gemini_error_cooldown", "Gemini ended consecutive turns with an error message; the account is cooling down."})
 		return true

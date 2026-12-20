@@ -94,7 +94,19 @@ func driverFromLookup(get func(string) string) (browserDriver, error) {
 		return browserDriver{}, errors.New("GEMINATION_GOOGLE_ACCOUNT is required")
 	}
 
+	reuseTabs, err := crossTurnTabReuseValue(get)
+	if err != nil {
+		return browserDriver{}, err
+	}
 	env := append(binding, "GEMINATION_GOOGLE_ACCOUNT="+account, "GEMINATION_DRIVER_CONTROL=stdin")
+	if reuseTabs {
+		switch get("GEMINATION_BROWSER") {
+		case "chromium", "chrome", "edge", "brave":
+			env = append(env, crossTurnTabReuseEnv+"=1")
+		default:
+			return browserDriver{}, errors.New(crossTurnTabReuseEnv + " requires a dedicated Chromium browser")
+		}
+	}
 	if mode := get("GEMINATION_ASIDE_MODE_ID"); mode != "" {
 		if !webModeID.MatchString(mode) {
 			return browserDriver{}, errors.New("invalid GEMINATION_ASIDE_MODE_ID")
@@ -187,6 +199,16 @@ type driverReply struct {
 	lastSendAge  time.Duration
 	models       []webMode
 	conversation *browserConversation
+	telemetry    *driverTelemetry
+}
+
+// Aggregates only, optional on the wire for legacy driver compatibility.
+type driverTelemetry struct {
+	Navigations     uint64 `json:"navigations"`
+	BrowserLaunches uint64 `json:"browserLaunches"`
+	HTTPRequests    uint64 `json:"httpRequests"`
+	EncodedBytes    uint64 `json:"encodedBytes"`
+	ObservedTabs    uint64 `json:"observedTabs"`
 }
 
 // driverInput is one browser request. AllowResend lets the driver send the
@@ -195,6 +217,7 @@ type driverReply struct {
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
 	Parallel            *parallelDriver      `json:"-"`
+	OnStart             func()               `json:"-"`
 	OnSent              func()               `json:"-"`
 	Prompt              string               `json:"prompt"`
 	TurnNonce           string               `json:"turnNonce,omitempty"`
@@ -205,6 +228,7 @@ type driverInput struct {
 	WebModel            *webModeChoice       `json:"webModel,omitempty"`
 	ListModels          bool                 `json:"listModels,omitempty"`
 	IncludeConversation bool                 `json:"includeConversation,omitempty"`
+	IncludeMetrics      bool                 `json:"includeMetrics,omitempty"`
 	Continuation        *browserContinuation `json:"continuation,omitempty"`
 }
 
@@ -237,6 +261,9 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 	cmd.Cancel = stdin.Close
 	if err := startWithAccountLock(cmd, lease); err != nil {
 		return driverReply{}, err
+	}
+	if request.OnStart != nil {
+		request.OnStart()
 	}
 	_, writeErr := stdin.Write(append(input, '\n'))
 	if writeErr != nil {
@@ -297,10 +324,15 @@ func decodeDriverReply(data []byte, request driverInput) (driverReply, error) {
 		Models        []webMode            `json:"models"`
 		Conversation  *browserConversation `json:"conversation"`
 		Resumable     *bool                `json:"resumable"`
+		Telemetry     *driverTelemetry     `json:"telemetry"`
 	}
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
 		reply.Sends < 1 || reply.Sends > 2 || reply.LastSendAgeMS == nil || *reply.LastSendAgeMS < 0 ||
 		*reply.LastSendAgeMS > request.BrowserTimeoutMS || (reply.Models != nil && len(reply.Models) == 0) {
+		return driverReply{}, errDriverReply
+	}
+	if t := reply.Telemetry; t != nil && (!request.IncludeMetrics || t.Navigations > 2 || t.BrowserLaunches > 1 ||
+		t.ObservedTabs > 16 || t.HTTPRequests > 1_000_000 || t.EncodedBytes > 1<<40) {
 		return driverReply{}, errDriverReply
 	}
 	if c := reply.Conversation; c != nil {
@@ -334,5 +366,5 @@ func decodeDriverReply(data []byte, request driverInput) (driverReply, error) {
 			}
 		}
 	}
-	return driverReply{text: *reply.Text, sends: reply.Sends, lastSendAge: time.Duration(*reply.LastSendAgeMS) * time.Millisecond, models: reply.Models, conversation: reply.Conversation}, nil
+	return driverReply{text: *reply.Text, sends: reply.Sends, lastSendAge: time.Duration(*reply.LastSendAgeMS) * time.Millisecond, models: reply.Models, conversation: reply.Conversation, telemetry: reply.Telemetry}, nil
 }

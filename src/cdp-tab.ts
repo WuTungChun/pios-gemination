@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CdpPipe } from "./cdp-pipe.ts";
 import { PageLocator } from "./cdp-locator.ts";
-import { BrowserDriverError } from "./page-driver.ts";
+import { BrowserDriverError, type BrowserTelemetry } from "./page-driver.ts";
 
 const frame = z.object({ id: z.string(), parentId: z.string().optional(), loaderId: z.string().optional(), url: z.string(), urlFragment: z.string().optional() });
 const objectId = z.object({ objectId: z.string() });
@@ -55,9 +55,11 @@ export class ChromiumTab {
   private loaderId = "";
   private context?: Promise<number>;
   private listeners: (() => void)[] = [];
+  private telemetry?: BrowserTelemetry;
+  private networkEnabled = false;
   private closed = false;
   private constructor(private readonly pipe: CdpPipe, private readonly id: string, private readonly session: string, readonly account: BrowserAccount) {}
-  static async create(pipe: CdpPipe, account: BrowserAccount): Promise<ChromiumTab> {
+  static async create(pipe: CdpPipe, account: BrowserAccount, telemetry?: BrowserTelemetry): Promise<ChromiumTab> {
     const { targetId } = z.object({ targetId: z.string() }).parse(await pipe.send("Target.createTarget", { url: "about:blank" }));
     const { sessionId } = z.object({ sessionId: z.string() }).parse(await pipe.send("Target.attachToTarget", { targetId, flatten: true }));
     const tab = new ChromiumTab(pipe, targetId, sessionId, account);
@@ -70,7 +72,37 @@ export class ChromiumTab {
     }));
     await tab.send("Page.enable");
     tab.syncFrame(await tab.mainFrame());
+    if (telemetry) await tab.setTelemetry(telemetry);
     return tab;
+  }
+  async setTelemetry(telemetry?: BrowserTelemetry) {
+    this.telemetry = telemetry;
+    if (!telemetry) return;
+    if (this.networkEnabled) {
+      telemetry.observedTabs++;
+      return;
+    }
+    {
+      // Passive accounting only. Never record URLs, request IDs, bodies,
+      // headers or cookies, or intercept/block/alter a network request.
+      const removeRequest = this.on("Network.requestWillBeSent", data => {
+        const parsed = z.object({ request: z.object({ url: z.string() }) }).safeParse(data);
+        if (parsed.success && /^https?:\/\//i.test(parsed.data.request.url) && this.telemetry) this.telemetry.httpRequests++;
+      });
+      const removeBytes = this.on("Network.loadingFinished", data => {
+        const parsed = z.object({ encodedDataLength: z.number().nonnegative() }).safeParse(data);
+        if (parsed.success && this.telemetry) this.telemetry.encodedBytes += Math.floor(parsed.data.encodedDataLength);
+      });
+      try {
+        await this.send("Network.enable");
+        this.networkEnabled = true;
+        telemetry.observedTabs++;
+        this.listeners.push(removeRequest, removeBytes);
+      } catch {
+        removeRequest();
+        removeBytes();
+      }
+    }
   }
   private syncFrame(current: { readonly id: string; readonly loaderId?: string; readonly url: string; readonly urlFragment?: string }) {
     if (current.id !== this.frameId || (current.loaderId && current.loaderId !== this.loaderId)) {
@@ -155,6 +187,7 @@ export class ChromiumTab {
     if (this.closed) return;
     this.closed = true;
     for (const remove of this.listeners) remove();
-    await this.pipe.send("Target.closeTarget", { targetId: this.id });
+    const result = z.object({ success: z.boolean() }).parse(await this.pipe.send("Target.closeTarget", { targetId: this.id }));
+    if (!result.success) throw new BrowserDriverError("browser_session_failed");
   }
 }

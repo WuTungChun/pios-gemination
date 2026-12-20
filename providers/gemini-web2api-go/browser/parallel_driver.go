@@ -102,6 +102,9 @@ func (p *parallelDriver) submit(ctx context.Context, d browserDriver, input driv
 			p.failure = err
 			return 0, nil, err
 		}
+		if input.OnStart != nil {
+			input.OnStart()
+		}
 	}
 	p.nextID++
 	id := p.nextID
@@ -282,6 +285,12 @@ func (p *parallelDriver) fail(err error) {
 		p.stopLocked(err)
 		p.kill()
 	}
+}
+
+func (p *parallelDriver) reusable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cmd != nil && p.failure == nil && len(p.pending) == 0
 }
 
 // The gateway releases its account lease only after the final tab finishes
