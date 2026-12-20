@@ -37,25 +37,38 @@ test.skipIf(!browser)("one dedicated browser isolates outstanding replies, saved
     executable = join(dir, "fixture-browser");
     writeFileSync(executable, "#!/bin/sh\nexec " + quote(browser!) + " --use-mock-keychain '--host-resolver-rules=MAP * ~NOTFOUND' \"$@\"\n", { mode: 0o700 });
   }
-  const batch = new ChromiumBatch({ executable, profileDir: join(dir, "profile"), headless: process.env.GEMINATION_TEST_HEADED !== "1", requireOwned: false }, email);
+  const batch = new ChromiumBatch({ executable, profileDir: join(dir, "profile"), headless: process.env.GEMINATION_TEST_HEADED !== "1", requireOwned: false }, email, undefined, true);
   const launches = spyOn(CdpPipe, "launch");
   const tabs: ChromiumTab[] = [];
   const events: string[] = [];
+  let wrongSavedAccount = false;
+  const wrongAccountHtml = html.replace(email, "wrong@example.test");
+  let targetCreations = 0;
+  const originalSend = CdpPipe.prototype.send;
+  const targetTracker = spyOn(CdpPipe.prototype, "send").mockImplementation(function(this: CdpPipe, method, params, sessionId) {
+    if (method === "Target.createTarget") targetCreations++;
+    return originalSend.call(this, method, params, sessionId);
+  });
+  const configuredTabs = new WeakSet<ChromiumTab>();
   const navigate = ChromiumTab.prototype.navigate;
   // Every navigation and subresource is fulfilled locally before DNS/TLS.
   const intercept = spyOn(ChromiumTab.prototype, "navigate").mockImplementation(async function(this: ChromiumTab, url) {
     tabs.push(this);
-    this.on("Fetch.requestPaused", raw => {
-      const { requestId, resourceType } = raw as { requestId: string; resourceType: string };
-      void this.send("Fetch.fulfillRequest", { requestId, responseCode: 200,
-        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
-        body: Buffer.from(resourceType === "Document" ? html : "").toString("base64"),
-      }).catch(() => {});
-    });
-    this.on("Runtime.consoleAPICalled", raw => {
-      const line = (raw as { args: { value?: string }[] }).args[0]?.value;
-      if (typeof line === "string" && line.startsWith("fixture ")) events.push(line);
-    });
+    if (!configuredTabs.has(this)) {
+      configuredTabs.add(this);
+      this.on("Fetch.requestPaused", raw => {
+        const { requestId, resourceType, request } = raw as { requestId: string; resourceType: string; request: { url: string } };
+        const body = resourceType === "Document" && wrongSavedAccount && request.url.includes("/fixture-slow") ? wrongAccountHtml : html;
+        void this.send("Fetch.fulfillRequest", { requestId, responseCode: 200,
+          responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+          body: Buffer.from(resourceType === "Document" ? body : "").toString("base64"),
+        }).catch(() => {});
+      });
+      this.on("Runtime.consoleAPICalled", raw => {
+        const line = (raw as { args: { value?: string }[] }).args[0]?.value;
+        if (typeof line === "string" && line.startsWith("fixture ")) events.push(line);
+      });
+    }
     await this.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await this.send("Runtime.enable");
     await navigate.call(this, url);
@@ -76,6 +89,8 @@ test.skipIf(!browser)("one dedicated browser isolates outstanding replies, saved
     await release();
     expect(await slow).toMatchObject({ text: "Read: slow", sends: 1, conversation: { id: "fixture-slow", turns: 1 } });
 
+    expect(targetCreations).toBe(2);
+    expect(new Set(tabs).size).toBe(2);
     tabs.length = 0;
     const followupSent = Promise.withResolvers<void>();
     const followup = runDriver({ ...request, prompt: "slow-next", webModel: second, continuation: history("slow") }, abort.signal, batch.session(), followupSent.resolve);
@@ -87,14 +102,29 @@ test.skipIf(!browser)("one dedicated browser isolates outstanding replies, saved
     sibling.abort();
     await expect(cancelled).rejects.toThrow();
     await release();
-    expect(await followup).toMatchObject({ text: "Read: slow-next", sends: 1, conversation: { id: "fixture-slow", turns: 2 } });
+    const final = await followup;
+    expect(final).toMatchObject({ text: "Read: slow-next", sends: 1, conversation: { id: "fixture-slow", turns: 2 } });
     expect(events.filter(event => event.startsWith("fixture send"))).toHaveLength(4);
     expect(events.at(-1)).toBe("fixture mode " + first.id);
     expect(launches).toHaveBeenCalledTimes(1);
+    // Both follow-ups reused their retained Chromium targets.
+    expect(targetCreations).toBe(2);
+    expect(new Set(tabs).size).toBe(2);
+    // A different account on the retained saved chat stops before Send.
+    wrongSavedAccount = true;
+    const mismatchedContinuation = {
+      id: "fixture-slow", turns: 2, replyHash: createHash("sha256").update(final.text).digest("hex"),
+    };
+    const beforeMismatch = events.length;
+    await expect(runDriver({ ...request, prompt: "must-not-send", webModel: second, continuation: mismatchedContinuation },
+      AbortSignal.timeout(20_000), batch.session(mismatchedContinuation))).rejects.toThrow("account_mismatch");
+    expect(targetCreations).toBe(2);
+    expect(events.slice(beforeMismatch).filter(event => event === "fixture click" || event.startsWith("fixture send"))).toEqual([]);
   } finally {
     abort.abort();
     await slow.catch(() => {});
     await batch.close();
+    targetTracker.mockRestore();
     intercept.mockRestore();
     launches.mockRestore();
     await removeMockCliDir(dir);

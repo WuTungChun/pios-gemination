@@ -21,7 +21,7 @@ func init() {
 	}
 }
 
-func parallelFixtureDriver(t *testing.T, mode string) browserDriver {
+func parallelFixtureDriver(t testing.TB, mode string) browserDriver {
 	t.Helper()
 	dir := t.TempDir()
 	self, err := os.Executable()

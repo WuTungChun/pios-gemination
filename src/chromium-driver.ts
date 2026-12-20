@@ -1,9 +1,10 @@
 import { CdpPipe, type ChromiumLaunch } from "./cdp-pipe.ts";
 import { ChromiumTab } from "./cdp-tab.ts";
 import { chromiumBinding, dedicatedDirectory } from "./chromium-settings.ts";
-import { driverMain, type BrowserTelemetry } from "./page-driver.ts";
-import { checkedProfile, HostedBrowserBatch, HostedPageSession } from "./page-session.ts";
+import { driverMain, type BrowserTelemetry, type DriverContinuation } from "./page-driver.ts";
+import { checkedProfile, ContinuationTabPool, HostedBrowserBatch, HostedPageSession, type ContinuationTabIdentity } from "./page-session.ts";
 import { browserProxyFromEnv } from "./browser-proxy.ts";
+import type { Refusal } from "./cdp-tab.ts";
 
 // ego lite opens only a profile that 'provider login' prepared.
 export type ChromiumProfile = ChromiumLaunch & { readonly requireOwned: boolean };
@@ -16,10 +17,14 @@ function launchChromium(profile: ChromiumProfile, signal: AbortSignal) {
 
 export class ChromiumBatch extends HostedBrowserBatch<CdpPipe> {
   private borrowed = false;
-  constructor(private readonly profile: ChromiumProfile, private readonly email: string, private readonly modeId?: string) {
+  private readonly refusal: Refusal = {};
+  private readonly retainedTabs?: ContinuationTabPool<ChromiumTab>;
+  constructor(private readonly profile: ChromiumProfile, private readonly email: string, private readonly modeId?: string,
+    persistContinuationTabs = false) {
     super(signal => launchChromium(profile, signal));
+    if (persistContinuationTabs) this.retainedTabs = new ContinuationTabPool<ChromiumTab>(4);
   }
-  session() {
+  session(continuation?: DriverContinuation) {
     const telemetry = emptyTelemetry();
     return new ChromiumSession(this.profile, this.email, this.modeId, async () => {
       const first = !this.borrowed;
@@ -27,7 +32,14 @@ export class ChromiumBatch extends HostedBrowserBatch<CdpPipe> {
       const host = await this.borrow();
       if (first) telemetry.browserLaunches++;
       return host;
-    }, telemetry);
+    }, telemetry, this.refusal, this.retainedTabs, continuation);
+  }
+  async close() {
+    try {
+      await this.retainedTabs?.close();
+    } finally {
+      await super.close();
+    }
   }
 }
 
@@ -36,25 +48,32 @@ function emptyTelemetry(): BrowserTelemetry {
 }
 
 export class ChromiumSession extends HostedPageSession<CdpPipe, ChromiumTab> {
+  readonly continuationTabReuse = true as const;
+  readonly continuationTabPersistence?: true;
   private metricsEnabled = false;
   constructor(profile: ChromiumProfile, email: string, modeId?: string, borrow?: () => Promise<CdpPipe>,
-    private readonly telemetry = emptyTelemetry()) {
+    private readonly telemetry = emptyTelemetry(), refusal: Refusal = {},
+    retainedTabs?: ContinuationTabPool<ChromiumTab>, continuation?: ContinuationTabIdentity) {
     super(email, modeId, async signal => {
       const host = await launchChromium(profile, signal);
       telemetry.browserLaunches++;
       return host;
-    }, borrow);
+    }, borrow, refusal, retainedTabs, continuation);
+    if (retainedTabs) this.continuationTabPersistence = true;
   }
   enableMetrics() { this.metricsEnabled = true; }
   metrics() { return { ...this.telemetry }; }
   protected createTab(pipe: CdpPipe) {
-    return ChromiumTab.create(pipe, { email: this.email, refusal: this.refusal }, this.metricsEnabled ? this.telemetry : undefined);
+    return ChromiumTab.create(pipe, { email: this.email, refusal: this.refusal });
+  }
+  protected async onTabOpen(tab: ChromiumTab) {
+    await tab.setTelemetry(this.metricsEnabled ? this.telemetry : undefined);
   }
 }
 
 let batch: ChromiumBatch | undefined;
-if (import.meta.main) await driverMain(() => {
-  if (batch) return batch.session();
+if (import.meta.main) await driverMain(continuation => {
+  if (batch) return batch.session(continuation);
   const env = chromiumBinding.parse(process.env);
   const profile = {
     executable: env.GEMINATION_CHROME_BIN, profileDir: env.GEMINATION_BROWSER_PROFILE_DIR,
@@ -64,6 +83,7 @@ if (import.meta.main) await driverMain(() => {
   if (process.env.GEMINATION_DRIVER_CONTROL !== "parallel-v1") {
     return new ChromiumSession(profile, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID);
   }
-  batch = new ChromiumBatch(profile, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID);
-  return batch.session();
+  batch = new ChromiumBatch(profile, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID,
+    process.env.GEMINATION_DRIVER_CROSS_TURN_CHROMIUM_TAB_REUSE === "1");
+  return batch.session(continuation);
 }, async () => batch?.close());

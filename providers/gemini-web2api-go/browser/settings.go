@@ -25,6 +25,7 @@ const (
 	browserTimeoutEnv          = "GEMINATION_BROWSER_TIMEOUT_MS"
 	browserTelemetryEnv        = "GEMINATION_BROWSER_TELEMETRY"
 	browserIdleTTLEnv          = "GEMINATION_BROWSER_IDLE_TTL"
+	crossTurnTabReuseEnv       = "GEMINATION_DRIVER_CROSS_TURN_CHROMIUM_TAB_REUSE"
 	accountConcurrencyEnv      = "GEMINATION_MAX_CONCURRENT_PER_ACCOUNT"
 	maxPromptBytesEnv          = "GEMINATION_MAX_PROMPT_BYTES"
 	contextCompactionEnv       = "GEMINATION_CONTEXT_COMPACTION"
@@ -55,6 +56,7 @@ type gatewaySettings struct {
 	maxConcurrentPerAccount int
 	browserIdleTTL          time.Duration
 	browserTelemetry        bool
+	crossTurnTabReuse       bool
 }
 
 // A queued turn may wait for every earlier slot to submit or time out.
@@ -120,6 +122,13 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	if idleTTL > 0 && concurrency != 1 {
 		return gatewaySettings{}, errors.New(browserIdleTTLEnv + " requires one account slot")
 	}
+	reuseTabs, err := crossTurnTabReuseFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
+	if reuseTabs && idleTTL == 0 {
+		return gatewaySettings{}, errors.New(crossTurnTabReuseEnv + " requires " + browserIdleTTLEnv)
+	}
 	var telemetry bool
 	switch strings.TrimSpace(os.Getenv(browserTelemetryEnv)) {
 	case "", "0", "off":
@@ -131,6 +140,7 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	return gatewaySettings{
 		browserTelemetry:        telemetry,
 		browserIdleTTL:          idleTTL,
+		crossTurnTabReuse:       reuseTabs,
 		maxConcurrentPerAccount: concurrency,
 		traffic:                 traffic,
 		limits:                  modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
@@ -153,6 +163,21 @@ func browserIdleTTLFromEnv() (time.Duration, error) {
 		return 0, errors.New(browserIdleTTLEnv + " must be off, 0, or a duration from 5s through 5m")
 	}
 	return d, nil
+}
+
+func crossTurnTabReuseFromEnv() (bool, error) {
+	return crossTurnTabReuseValue(os.Getenv)
+}
+
+func crossTurnTabReuseValue(get func(string) string) (bool, error) {
+	switch strings.TrimSpace(get(crossTurnTabReuseEnv)) {
+	case "", "0", "off":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, errors.New(crossTurnTabReuseEnv + " must be 0, off, or 1")
+	}
 }
 
 func browserTimeoutFromEnv() (time.Duration, error) {

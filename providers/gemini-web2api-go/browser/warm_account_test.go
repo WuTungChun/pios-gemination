@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -80,8 +81,20 @@ func TestWarmAccountReusesDriverAndReleasesLease(t *testing.T) {
 	var m map[string]any
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil || m["driver_process_starts"] != float64(1) ||
 		m["warm_account_reuses"] != float64(2) || m["observed_model_sends"] != float64(3) ||
-		m["model_turns"] != float64(3) || strings.Contains(w.Body.String(), "private") {
+		m["model_turns"] != float64(3) || m["tool_call_turns"] != float64(0) || m["client_tool_calls_in_reply"] != float64(0) ||
+		strings.Contains(w.Body.String(), "private") {
 		t.Fatalf("invalid metrics: %d %s", w.Code, w.Body)
+	}
+	histogram, ok := m["turn_duration_histogram_ms"].(map[string]any)
+	if !ok || len(histogram) != runtimeDurationBucketCount+1 {
+		t.Fatalf("duration histogram missing: %d %s", w.Code, w.Body)
+	}
+	var measured uint64
+	for _, count := range histogram {
+		measured += uint64(count.(float64))
+	}
+	if measured != 3 {
+		t.Fatalf("duration histogram did not count all completed turns: %d %s", measured, w.Body)
 	}
 	g.shutdownAccount()
 	lease, err := d.acquireAccount()
@@ -173,5 +186,82 @@ func TestWarmAccountFixtureSoak(t *testing.T) {
 	}
 	if g.metrics.driverStarts.Load() != 1 || g.metrics.observedSends.Load() != 50 || g.metrics.warmReuse.Load() != 49 {
 		t.Fatal("fixture soak did not retain exactly one process")
+	}
+}
+
+// Compares identical sequential fixture workloads with the warm setting off
+// and on. The fixture measures process-start overhead, not Chromium or Google.
+func BenchmarkSequentialAccountLifecycle(b *testing.B) {
+	const turns = 12
+	for _, mode := range []struct{ name, slots, idleTTL string }{{"cold_parallel", "2", "off"}, {"warm_single_slot", "1", "30s"}} {
+		b.Run(mode.name, func(b *testing.B) {
+			// Both cases use the same persistent-driver fixture protocol. The
+			// cold comparator has idle reuse disabled; its two configured slots
+			// are not exercised concurrently by this sequential workload.
+			b.Setenv(accountConcurrencyEnv, mode.slots)
+			b.Setenv(browserIdleTTLEnv, mode.idleTTL)
+			b.Setenv(minSendIntervalEnv, "0s")
+			d := parallelFixtureDriver(b, "serial")
+			settings, err := gatewaySettingsFromEnv()
+			if err != nil {
+				b.Fatal(err)
+			}
+			var starts, reuses uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.StopTimer()
+			for i := 0; i < b.N; i++ {
+				g := newGateway(testAPIKey, d, settings, time.Now)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				b.StartTimer()
+				var failure string
+				for turn := 0; turn < turns; turn++ {
+					if w := parallelHTTP(ctx, g.handler(), "", "fixture benchmark"); w.Code != http.StatusOK {
+						failure = fmt.Sprintf("turn %d failed: %d %s", turn, w.Code, w.Body)
+						break
+					}
+				}
+				b.StopTimer()
+				starts += g.metrics.driverStarts.Load()
+				reuses += g.metrics.warmReuse.Load()
+				g.shutdownAccount()
+				cancel()
+				if failure != "" {
+					b.Fatal(failure)
+				}
+			}
+			denominator := float64(b.N * turns)
+			b.ReportMetric(float64(starts)/denominator, "driver-starts/turn")
+			b.ReportMetric(float64(reuses)/denominator, "warm-reuses/turn")
+		})
+	}
+}
+
+func TestCrossTurnTabReuseRequiresWarmSingleSlot(t *testing.T) {
+	t.Setenv(accountConcurrencyEnv, "1")
+	t.Setenv(browserIdleTTLEnv, "off")
+	for _, value := range []string{"", "0", "off"} {
+		t.Setenv(crossTurnTabReuseEnv, value)
+		s, err := gatewaySettingsFromEnv()
+		if err != nil || s.crossTurnTabReuse {
+			t.Fatalf("%s=%q: got %v, %v", crossTurnTabReuseEnv, value, s.crossTurnTabReuse, err)
+		}
+	}
+	t.Setenv(crossTurnTabReuseEnv, "1")
+	if _, err := gatewaySettingsFromEnv(); err == nil || !strings.Contains(err.Error(), browserIdleTTLEnv) {
+		t.Fatalf("reuse accepted without warm idle TTL: %v", err)
+	}
+	t.Setenv(browserIdleTTLEnv, "30s")
+	if s, err := gatewaySettingsFromEnv(); err != nil || !s.crossTurnTabReuse {
+		t.Fatalf("warm single-slot reuse rejected: %v", err)
+	}
+	t.Setenv(accountConcurrencyEnv, "2")
+	if _, err := gatewaySettingsFromEnv(); err == nil {
+		t.Fatal("warm reuse accepted with multiple slots")
+	}
+	t.Setenv(accountConcurrencyEnv, "1")
+	t.Setenv(crossTurnTabReuseEnv, "yes")
+	if _, err := gatewaySettingsFromEnv(); err == nil {
+		t.Fatal("invalid cross-turn reuse setting accepted")
 	}
 }

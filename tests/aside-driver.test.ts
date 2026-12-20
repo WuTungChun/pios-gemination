@@ -3314,6 +3314,7 @@ test("refuses a renamed mode at dispatch after the host rechecks the cooldown", 
 
 type FixtureTab = {
   evaluate(read: unknown, input?: unknown, options?: EvaluateOptions): unknown;
+  navigate?(url: string): Promise<void> | void;
   getByRole(...args: unknown[]): { evaluate(read: unknown, spec: unknown): unknown };
   locator(selector: string): unknown;
 };
@@ -5678,39 +5679,44 @@ test("reports Google's refusal when the client disconnects during a picker wait 
   }
 }, 14_000);
 
-// A saved chat that opens once cancellation has started waits for nothing in
-// it: cancel reads it for Google's refusal at once, so a challenge shown in
-// place of its account link still reaches the host's cooldown report.
-test("reports Google's refusal when the saved chat opens with a challenge after the client disconnected", async () => {
+// A saved-chat navigation that is in flight once cancellation starts is
+// checked after it commits, so a challenge in the new document still reaches
+// the host's cooldown report.
+test("reports Google's refusal when the saved-chat navigation commits a challenge after the client disconnected", async () => {
   const page = historyPage();
+  (page.state.request as Record<string, unknown>).continuationTabReuse = true;
   const savedHref = savedRoot + "/" + savedId;
   const opening = Promise.withResolvers<void>();
   const opened = Promise.withResolvers<void>();
   const openTab = page.state.openTab as (url: string) => FixtureTab;
-  page.state.openTab = async (url: string) => {
-    if (url !== savedHref) return openTab(url);
-    opening.resolve();
-    await opened.promise;
+  page.state.openTab = (url: string) => {
     const tab = openTab(url);
-    return { ...tab, locator(selector: string) {
-      if (!selector.startsWith("a.mavatar-footer-left")) return tab.locator(selector);
-      // Google's challenge replaced the account link: a wait for it ends only at its own timeout.
-      return { waitFor: ({ timeout }: { timeout: number }) => new Promise((_, reject) => {
-        setTimeout(() => reject(new Error(`locator.waitFor: Timeout ${timeout}ms exceeded.`)), timeout);
-      }) };
+    if (url !== savedRoot) return tab;
+    return { ...tab, navigate: async (next: string) => {
+      if (next !== savedHref) throw new Error("unexpected saved-chat URL");
+      opening.resolve();
+      await opened.promise;
+      page.view.href = next;
+      page.view.challenge = true;
+    }, evaluate(read: unknown, input?: unknown, options?: EvaluateOptions) {
+      if (typeof input === "string" && input.includes("recaptcha")) return {
+        href: page.view.href,
+        label: "Google Account: Example (" + email + ")",
+        challenge: page.view.challenge,
+      };
+      return tab.evaluate(read, input, options);
     } };
   };
   await pageScript.runInNewContext(page.state);
   const api = page.state.gemination!;
   const prepared = api.prepare().catch((error: Error) => error.message);
-  // The chat root has closed and the saved chat's tab is still opening when the client disconnects.
+  // The owned root tab is still navigating when the client disconnects.
   await opening.promise;
   const cancelled = api.cancel();
-  page.view.challenge = true;
   opened.resolve();
   await cancelled;
   // The host's cleanup reports the cooldown when cancel returns with a latched refusal.
-  expect({ googleSorry: api.googleSorry, closed: page.trace.closed }).toEqual({ googleSorry: true, closed: ["tab-1 " + primary.id, "tab-2 " + quick.id] });
+  expect({ googleSorry: api.googleSorry, closed: page.trace.closed }).toEqual({ googleSorry: true, closed: ["tab-1 " + primary.id] });
   expect({ prepared: await prepared, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ prepared: "google_sorry", fills: [], sends: [] });
 }, 12_000);
 

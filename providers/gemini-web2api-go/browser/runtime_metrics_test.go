@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 )
 
 func TestOptionalDriverTelemetry(t *testing.T) {
@@ -22,5 +23,22 @@ func TestOptionalDriverTelemetry(t *testing.T) {
 	}
 	if _, err := decodeDriverReply([]byte(`{"text":"ok","sends":1,"lastSendAgeMs":0}`), input); err != nil {
 		t.Fatal("legacy reply rejected", err)
+	}
+}
+
+func TestRuntimeMetricsUseBoundedDurationAndToolCallCounters(t *testing.T) {
+	var m runtimeMetrics
+	m.finish("completed", 9*time.Millisecond)
+	m.finish("completed", 10_500*time.Microsecond)
+	m.finish("completed", 25*time.Millisecond)
+	m.finish("failed", 31*time.Second)
+	m.recordToolCalls(3)
+	m.recordToolCalls(0)
+
+	if m.durationMS != 31044 || m.durationBins[0] != 1 || m.durationBins[1] != 2 || m.durationBins[runtimeDurationBucketCount] != 1 {
+		t.Fatalf("duration metrics incorrect: total=%d bins=%v", m.durationMS, m.durationBins)
+	}
+	if m.outcomes["completed"] != 3 || m.outcomes["failed"] != 1 || m.toolCallTurns.Load() != 1 || m.toolCalls.Load() != 3 {
+		t.Fatalf("outcome or tool-call metrics incorrect: outcomes=%v turns=%d calls=%d", m.outcomes, m.toolCallTurns.Load(), m.toolCalls.Load())
 	}
 }

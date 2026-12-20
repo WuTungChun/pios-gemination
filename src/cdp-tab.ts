@@ -55,6 +55,8 @@ export class ChromiumTab {
   private loaderId = "";
   private context?: Promise<number>;
   private listeners: (() => void)[] = [];
+  private telemetry?: BrowserTelemetry;
+  private networkEnabled = false;
   private closed = false;
   private constructor(private readonly pipe: CdpPipe, private readonly id: string, private readonly session: string, readonly account: BrowserAccount) {}
   static async create(pipe: CdpPipe, account: BrowserAccount, telemetry?: BrowserTelemetry): Promise<ChromiumTab> {
@@ -70,27 +72,37 @@ export class ChromiumTab {
     }));
     await tab.send("Page.enable");
     tab.syncFrame(await tab.mainFrame());
-    if (telemetry) {
+    if (telemetry) await tab.setTelemetry(telemetry);
+    return tab;
+  }
+  async setTelemetry(telemetry?: BrowserTelemetry) {
+    this.telemetry = telemetry;
+    if (!telemetry) return;
+    if (this.networkEnabled) {
+      telemetry.observedTabs++;
+      return;
+    }
+    {
       // Passive accounting only. Never record URLs, request IDs, bodies,
       // headers or cookies, or intercept/block/alter a network request.
-      const removeRequest = tab.on("Network.requestWillBeSent", data => {
+      const removeRequest = this.on("Network.requestWillBeSent", data => {
         const parsed = z.object({ request: z.object({ url: z.string() }) }).safeParse(data);
-        if (parsed.success && /^https?:\/\//i.test(parsed.data.request.url)) telemetry.httpRequests++;
+        if (parsed.success && /^https?:\/\//i.test(parsed.data.request.url) && this.telemetry) this.telemetry.httpRequests++;
       });
-      const removeBytes = tab.on("Network.loadingFinished", data => {
+      const removeBytes = this.on("Network.loadingFinished", data => {
         const parsed = z.object({ encodedDataLength: z.number().nonnegative() }).safeParse(data);
-        if (parsed.success) telemetry.encodedBytes += Math.floor(parsed.data.encodedDataLength);
+        if (parsed.success && this.telemetry) this.telemetry.encodedBytes += Math.floor(parsed.data.encodedDataLength);
       });
       try {
-        await tab.send("Network.enable");
+        await this.send("Network.enable");
+        this.networkEnabled = true;
         telemetry.observedTabs++;
-        tab.listeners.push(removeRequest, removeBytes);
+        this.listeners.push(removeRequest, removeBytes);
       } catch {
         removeRequest();
         removeBytes();
       }
     }
-    return tab;
   }
   private syncFrame(current: { readonly id: string; readonly loaderId?: string; readonly url: string; readonly urlFragment?: string }) {
     if (current.id !== this.frameId || (current.loaderId && current.loaderId !== this.loaderId)) {

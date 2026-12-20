@@ -189,8 +189,11 @@ export interface BrowserSession {
   readonly email: string;
   readonly modeId?: string;
   readonly dedicatedProfile?: true;
+  readonly continuationTabReuse?: true;
+  readonly continuationTabPersistence?: true;
   enableMetrics?(): void;
   metrics?(): BrowserTelemetry;
+  retainContinuationTab?(identity: { readonly id: string; readonly turns: number; readonly replyHash: string }): boolean;
   connect(options: ReplOptions): Promise<void>;
   repl(code: string, options: ReplOptions): Promise<string[]>;
   close(): Promise<void>;
@@ -297,7 +300,9 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     // starts a call or a comment, and no line or paragraph separator starts a
     // line.
     const input = JSON.stringify({
-      email: session.email, dedicatedProfile: session.dedicatedProfile, prompt, turnNonce: request.turnNonce, allowResend, minSendIntervalMs, webModel, listModels,
+      email: session.email, dedicatedProfile: session.dedicatedProfile, continuationTabReuse: session.continuationTabReuse,
+      persistContinuationTab: session.continuationTabPersistence,
+      prompt, turnNonce: request.turnNonce, allowResend, minSendIntervalMs, webModel, listModels,
       defaultModeId, continuation, includeConversation, driverDeadline, parallel: onSent ? true : undefined,
     }).replace(/[(/\u2028\u2029]/g, character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
     pageStarted = true;
@@ -327,6 +332,12 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     const replies = lines.filter(line => line.startsWith(replyPrefix));
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
+    if (session.continuationTabPersistence === true && reply.conversation && reply.resumable !== false) {
+      session.retainContinuationTab?.({
+        ...reply.conversation,
+        replyHash: createHash("sha256").update(reply.text, "utf8").digest("hex"),
+      });
+    }
     const lastSendAgeMs = Math.floor(performance.now() - lastSend);
     pageSettled = true;
     return { ...reply, sends, lastSendAgeMs, ...(request.includeMetrics ? {
@@ -383,7 +394,9 @@ const parallelFrame = z.union([
   z.strictObject({ id: controlId, request: z.unknown() }),
 ]);
 
-async function parallelMain(createSession: () => BrowserSession, closeBatch?: () => Promise<void>) {
+export type DriverContinuation = { readonly id: string; readonly turns: number; readonly replyHash: string };
+
+async function parallelMain(createSession: (continuation?: DriverContinuation) => BrowserSession, closeBatch?: () => Promise<void>) {
   const pipe = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const active = new Map<number, { stop: AbortController; done: Promise<void> }>();
   const batch: BatchState = {};
@@ -429,7 +442,7 @@ async function parallelMain(createSession: () => BrowserSession, closeBatch?: ()
       const done = Promise.resolve().then(async () => {
         let terminal;
         try {
-          const reply = await runDriver(input.data, controller.signal, createSession(), () => {
+          const reply = await runDriver(input.data, controller.signal, createSession(input.data.continuation), () => {
             submitting = undefined;
             write({ id, sent: true });
           }, batch);
@@ -462,7 +475,7 @@ async function parallelMain(createSession: () => BrowserSession, closeBatch?: ()
   }
 }
 
-export async function driverMain(createSession: () => BrowserSession, closeBatch?: () => Promise<void>): Promise<void> {
+export async function driverMain(createSession: (continuation?: DriverContinuation) => BrowserSession, closeBatch?: () => Promise<void>): Promise<void> {
   if (process.env.GEMINATION_DRIVER_CONTROL === "parallel-v1") return parallelMain(createSession, closeBatch);
   const stop = new AbortController();
   const cancel = () => stop.abort();
@@ -477,7 +490,8 @@ export async function driverMain(createSession: () => BrowserSession, closeBatch
     const input = pipe
       ? JSON.parse((await once(pipe, "line", { signal: stop.signal }))[0])
       : await Bun.stdin.json();
-    const reply = await runDriver(requestSchema.parse(input), stop.signal, createSession());
+    const request = requestSchema.parse(input);
+    const reply = await runDriver(request, stop.signal, createSession(request.continuation));
     process.stdout.write(JSON.stringify(reply));
   } catch (error) {
     if (error instanceof BrowserDriverError && error.detail) console.error("failure=" + JSON.stringify(error.detail));

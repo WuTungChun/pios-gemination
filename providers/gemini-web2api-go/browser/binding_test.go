@@ -78,3 +78,41 @@ func TestChromiumDriverReceivesOnlyAnExplicitUnsafeProfileLocation(t *testing.T)
 		}
 	}
 }
+
+func TestChromiumCrossTurnTabReuseIsForwardedOnlyToChromium(t *testing.T) {
+	dir := t.TempDir()
+	values := map[string]string{
+		"GEMINATION_GOOGLE_ACCOUNT":      testAccount,
+		"GEMINATION_BROWSER":             "chromium",
+		"GEMINATION_CHROME_BIN":          filepath.Join(dir, "chrome"),
+		"GEMINATION_BROWSER_PROFILE_DIR": filepath.Join(dir, "dedicated"),
+		"GEMINATION_BROWSER_HEADLESS":    "1",
+		crossTurnTabReuseEnv:             "1",
+	}
+	driver, err := driverFromValues(filepath.Join(dir, "bun"), filepath.Join(dir, "driver.ts"), values)
+	if err != nil || !slices.Contains(driver.env, crossTurnTabReuseEnv+"=1") {
+		t.Fatalf("reuse binding not forwarded: %v %q", err, driver.env)
+	}
+	for _, value := range []string{"", "0", "off"} {
+		values[crossTurnTabReuseEnv] = value
+		driver, err := driverFromValues(filepath.Join(dir, "bun"), filepath.Join(dir, "driver.ts"), values)
+		if err != nil || slices.Contains(driver.env, crossTurnTabReuseEnv+"=1") {
+			t.Fatalf("%s=%q forwarded or rejected: %v %q", crossTurnTabReuseEnv, value, err, driver.env)
+		}
+	}
+	values[crossTurnTabReuseEnv] = "yes"
+	if _, err := driverFromValues(filepath.Join(dir, "bun"), filepath.Join(dir, "driver.ts"), values); err == nil {
+		t.Fatal("invalid cross-turn reuse value accepted")
+	}
+	values[crossTurnTabReuseEnv] = "1"
+	values["GEMINATION_BROWSER"] = "abkit"
+	delete(values, "GEMINATION_CHROME_BIN")
+	delete(values, "GEMINATION_BROWSER_PROFILE_DIR")
+	delete(values, "GEMINATION_BROWSER_HEADLESS")
+	values["GEMINATION_ABKIT_BIN"] = filepath.Join(dir, "ABHost")
+	values["GEMINATION_ABKIT_DATA_DIR"] = filepath.Join(dir, "abkit-data")
+	values["GEMINATION_ABKIT_PROFILE"] = "alpha"
+	if _, err := driverFromValues(filepath.Join(dir, "bun"), filepath.Join(dir, "driver.ts"), values); err == nil {
+		t.Fatal("cross-turn reuse accepted for ABKit")
+	}
+}

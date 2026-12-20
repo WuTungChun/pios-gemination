@@ -94,7 +94,19 @@ func driverFromLookup(get func(string) string) (browserDriver, error) {
 		return browserDriver{}, errors.New("GEMINATION_GOOGLE_ACCOUNT is required")
 	}
 
+	reuseTabs, err := crossTurnTabReuseValue(get)
+	if err != nil {
+		return browserDriver{}, err
+	}
 	env := append(binding, "GEMINATION_GOOGLE_ACCOUNT="+account, "GEMINATION_DRIVER_CONTROL=stdin")
+	if reuseTabs {
+		switch get("GEMINATION_BROWSER") {
+		case "chromium", "chrome", "edge", "brave":
+			env = append(env, crossTurnTabReuseEnv+"=1")
+		default:
+			return browserDriver{}, errors.New(crossTurnTabReuseEnv + " requires a dedicated Chromium browser")
+		}
+	}
 	if mode := get("GEMINATION_ASIDE_MODE_ID"); mode != "" {
 		if !webModeID.MatchString(mode) {
 			return browserDriver{}, errors.New("invalid GEMINATION_ASIDE_MODE_ID")

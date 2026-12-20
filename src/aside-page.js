@@ -1704,13 +1704,19 @@ async function openSavedChat() {
   const original = await readPicker(() => true);
   if (!original.levels) throw new Error("web_model_mismatch");
   const root = new URL(await verifyDispatchAccount());
-  await closeOwned(tab);
-  active();
   savedHref = root.origin + root.pathname + "/" + continuation.id;
-  tab = await openOwnedTab(savedHref);
+  if (request.continuationTabReuse === true && typeof tab.navigate === "function") {
+    tab = await navigateOwnedTab(tab, savedHref);
+  } else {
+    // Drivers that have not opted into owned continuation navigation keep
+    // their existing open/close path.
+    await closeOwned(tab);
+    active();
+    tab = await openOwnedTab(savedHref);
+  }
   navigations++;
-  // A tab that opens after cancellation started waits for nothing: cancel
-  // reads it for Google's refusal as soon as this operation stops.
+  // A navigation that finishes after cancellation began is read for Google's
+  // refusal as soon as this operation stops.
   active();
   await verifyAccount(false, savedHref, actionDeadline, true);
   const opened = await readPicker(() => true, { original });
@@ -1722,11 +1728,12 @@ function ownedTabs() {
   return [...new Set([tab, heldTab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
 }
 
-// Tab openings still in flight. Cancellation waits for them within its
-// window, so a tab whose handle arrives after the client disconnected is still
-// read for Google's refusal. No opening starts once cancellation began, since
-// cancel may already have taken its inventory of tabs.
+// Tab openings and navigations still in flight. Cancellation waits for them
+// within its window, so a newly opened document is still read for Google's
+// refusal. No operation starts once cancellation began, since cancel may
+// already have taken its inventory of tabs.
 const openings = new Set();
+const pendingNavigations = new Set();
 
 async function openOwnedTab(url) {
   active();
@@ -1751,6 +1758,22 @@ async function openOwnedTab(url) {
     return chat;
   } finally {
     openings.delete(opening);
+  }
+}
+
+async function navigateOwnedTab(chat, url) {
+  active();
+  pendingNavigations.add(chat);
+  const navigation = Promise.resolve().then(async () => {
+    await chat.navigate(url);
+    return chat;
+  });
+  openings.add(navigation);
+  try {
+    return await navigation;
+  } finally {
+    openings.delete(navigation);
+    pendingNavigations.delete(chat);
   }
 }
 
@@ -1780,15 +1803,20 @@ async function cancelAndClose() {
     const deadline = Math.min(actionDeadline, Date.now() + finalReadBudget);
     return Promise.all(tabs.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
   };
+  // Keep a handle to tabs whose document may change after the first refusal
+  // read, even if their navigation settles before settledOpenings snapshots.
+  const inFlightNavigations = [...pendingNavigations];
   const checked = ownedTabs();
   await refusalChecks(checked);
-  // A tab still opening is waited for while a read of it still fits in the
-  // window, and read once its handle arrives, whether or not its opener has
-  // assigned it yet. One that arrives later is left to its opener, which stops
-  // at active() and checks and closes it in failSubmit, and to Aside, which
-  // closes the session's tabs when the driver disconnects.
-  const arrived = (await settledOpenings(actionDeadline - finalReadBudget)).filter(chat => !checked.includes(chat));
-  if (!googleSorry) await refusalChecks(arrived.filter(chat => !closedTabs.has(chat)));
+  // A pending tab opening or navigation is awaited while a read still fits
+  // in the window. One that settles later is left to its operation, which
+  // stops at active() and checks and closes it in failSubmit, and to Aside,
+  // which closes the session's tabs when the driver disconnects.
+  const arrived = await settledOpenings(actionDeadline - finalReadBudget);
+  // A navigation can finish in a tab already read above, so inspect its new
+  // document again to catch a refusal that appeared during cancellation.
+  const changedDocuments = [...new Set([...arrived, ...inFlightNavigations])];
+  if (!googleSorry) await refusalChecks(changedDocuments.filter(chat => !closedTabs.has(chat)));
   try {
     await changingPreference;
   } catch {
@@ -2295,6 +2323,7 @@ globalThis.gemination = {
   async finish(cooldown = false) {
     let resend = false;
     let failed = false;
+    let preserveConversationTab = false;
     sharedCooldown ||= cooldown;
     try {
       step = "read_reply";
@@ -2361,6 +2390,10 @@ globalThis.gemination = {
       const id = savedChatId(result.href);
       const conversation = (continuation || canResume) && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
       const resumable = continuation && conversation && !canResume ? false : undefined;
+      if (request.persistContinuationTab === true && conversation) {
+        retainTab(tab);
+        preserveConversationTab = true;
+      }
       console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation, resumable }));
     } catch (error) {
       failed = true;
@@ -2379,7 +2412,7 @@ globalThis.gemination = {
         }
         await putBack();
         // The reply frame is already printed; closing never replaces it.
-        await closeAll(owned);
+        await closeAll(preserveConversationTab ? owned.filter(chat => chat !== tab) : owned);
         // A refusal seen while restoring the picker still starts the network
         // cooldown, after a reply too.
         if (googleSorry) throw new Error("google_sorry");

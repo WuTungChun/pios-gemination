@@ -73,7 +73,7 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
 		browserTimeout: settings.browserTimeout, browserIdleTTL: settings.browserIdleTTL, browserTelemetry: settings.browserTelemetry,
-		sorryPath:      egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
+		sorryPath: egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
 		requests: journal,
 		memory:   newMemoryStore(settings.traffic.stateDir, sha256.Sum256([]byte(apiKey))),
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, slots),
@@ -423,6 +423,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		captureCompletedTurn(r, w, request, msg.Content)
 	}
 	responder.writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)
+	g.metrics.recordToolCalls(len(msg.ToolCalls))
 	if continuation != nil {
 		g.metrics.continued.Add(1)
 	}
