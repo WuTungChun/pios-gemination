@@ -116,6 +116,14 @@ func runParallelFixture(path, mode string) int {
 			fmt.Printf("{\"id\":%d,\"exit\":%d}\n", m.ID, driverProfileExit)
 		case "resend":
 			reply(m, 2)
+		case "serial":
+			reply(m, 1)
+		case "serial-sorry":
+			if m.ID == 1 {
+				reply(m, 1)
+			} else {
+				fmt.Printf("{\"id\":%d,\"exit\":%d}\n", m.ID, driverSorryExit)
+			}
 		case "pair", "cancel", "sorry", "eof":
 			if first.ID == 0 {
 				first = m

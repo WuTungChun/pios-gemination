@@ -22,6 +22,7 @@ const requestSchema = z.object({
   webModel: z.object({ ...webMode, thinking: z.string().min(1).optional() }).strict().optional(),
   listModels: z.boolean().optional(),
   includeConversation: z.boolean().optional(),
+  includeMetrics: z.boolean().optional(),
   continuation: conversation.extend({ replyHash: z.string().regex(/^[a-f0-9]{64}$/) }).optional(),
 });
 const replySchema = z.object({
@@ -177,10 +178,19 @@ export interface ReplOptions {
   readonly timeout: number;
 }
 
+export type BrowserTelemetry = {
+  browserLaunches: number;
+  httpRequests: number;
+  encodedBytes: number;
+  observedTabs: number;
+};
+
 export interface BrowserSession {
   readonly email: string;
   readonly modeId?: string;
   readonly dedicatedProfile?: true;
+  enableMetrics?(): void;
+  metrics?(): BrowserTelemetry;
   connect(options: ReplOptions): Promise<void>;
   repl(code: string, options: ReplOptions): Promise<string[]>;
   close(): Promise<void>;
@@ -277,6 +287,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
   let confirmedSorry = false;
   let failure: unknown;
   try {
+    if (request.includeMetrics) session.enableMetrics?.();
     await session.connect(options);
     // Aside refuses a whole cell, string literals included, when its source
     // calls a module (`import(`, `require(`, also with a comment before the
@@ -318,7 +329,9 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
     const lastSendAgeMs = Math.floor(performance.now() - lastSend);
     pageSettled = true;
-    return { ...reply, sends, lastSendAgeMs };
+    return { ...reply, sends, lastSendAgeMs, ...(request.includeMetrics ? {
+      telemetry: { navigations, ...session.metrics?.() },
+    } : {}) };
   } catch (error) {
     failure = error;
     if (error instanceof BrowserDriverError && error.exitCode === sorryExit) {

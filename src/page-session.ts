@@ -51,6 +51,7 @@ export abstract class HostedPageSession<Host extends BrowserHost, Tab extends Pa
   readonly dedicatedProfile = true;
   private host?: Host;
   private readonly tabs = new Set<Tab>();
+  private readonly closing = new Map<Tab, Promise<void>>();
   private closed = false;
   protected readonly refusal: Refusal = {};
   private readonly output = new AsyncLocalStorage<string[]>();
@@ -67,7 +68,7 @@ export abstract class HostedPageSession<Host extends BrowserHost, Tab extends Pa
       await tab.navigate(url);
       return tab;
     },
-    closeTab: (tab: Tab) => tab.close(), snapshot: (tab: Tab) => tab.snapshot(),
+    closeTab: (tab: Tab) => this.closeTab(tab), snapshot: (tab: Tab) => tab.snapshot(),
   });
   constructor(readonly email: string, readonly modeId: string | undefined,
     private readonly launch: Launch<Host>, private readonly borrow?: () => Promise<Host>) {}
@@ -111,16 +112,26 @@ export abstract class HostedPageSession<Host extends BrowserHost, Tab extends Pa
       signal.removeEventListener("abort", abort);
     }
   }
+  private closeTab(tab: Tab): Promise<void> {
+    let closing = this.closing.get(tab);
+    if (!closing) {
+      closing = Promise.resolve().then(() => tab.close());
+      this.closing.set(tab, closing);
+    }
+    return closing;
+  }
   async close() {
     this.closed = true;
     let timer: NodeJS.Timeout | undefined;
     try {
       if (!this.borrow) return await this.host?.close();
-      // The page normally closes its own tabs. Include a failed navigation
-      // that never returned a handle, without waiting on a stuck target.
+      // A successful borrowed turn must prove every owned tab was closed.
+      // Do not silently reuse a host after an uncertain or failed cleanup.
+      // Keep the original close promise so an idempotent second close cannot
+      // mask a failed first close.
       await Promise.race([
-        Promise.allSettled([...this.tabs].map(tab => tab.close())),
-        new Promise(resolve => { timer = setTimeout(resolve, 1_000); }),
+        Promise.all([...this.tabs].map(tab => this.closeTab(tab))),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(pageFailure()), 1_000); }),
       ]);
     } finally {
       clearTimeout(timer);

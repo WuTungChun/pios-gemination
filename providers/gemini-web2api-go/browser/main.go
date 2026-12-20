@@ -46,8 +46,20 @@ func run(ctx context.Context, port int) error {
 		if err != nil {
 			return fmt.Errorf("configure browser driver: %w", err)
 		}
-		handler = newGateway(key, driver, settings, time.Now).handler()
+		if settings.browserIdleTTL > 0 {
+			switch os.Getenv("GEMINATION_BROWSER") {
+			case "chromium", "chrome", "edge", "brave":
+			default:
+				return errors.New(browserIdleTTLEnv + " requires a dedicated Chromium browser")
+			}
+		}
+		g := newGateway(key, driver, settings, time.Now)
+		defer g.shutdownAccount()
+		handler = g.handler()
 	case "stdin":
+		if settings.browserIdleTTL > 0 {
+			return errors.New(browserIdleTTLEnv + " is not supported in pool mode")
+		}
 		config, err := poolConfigFromStdin()
 		if err != nil {
 			return err

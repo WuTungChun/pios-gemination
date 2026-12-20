@@ -1,7 +1,7 @@
 import { CdpPipe, type ChromiumLaunch } from "./cdp-pipe.ts";
 import { ChromiumTab } from "./cdp-tab.ts";
 import { chromiumBinding, dedicatedDirectory } from "./chromium-settings.ts";
-import { driverMain } from "./page-driver.ts";
+import { driverMain, type BrowserTelemetry } from "./page-driver.ts";
 import { checkedProfile, HostedBrowserBatch, HostedPageSession } from "./page-session.ts";
 import { browserProxyFromEnv } from "./browser-proxy.ts";
 
@@ -15,18 +15,40 @@ function launchChromium(profile: ChromiumProfile, signal: AbortSignal) {
 }
 
 export class ChromiumBatch extends HostedBrowserBatch<CdpPipe> {
+  private borrowed = false;
   constructor(private readonly profile: ChromiumProfile, private readonly email: string, private readonly modeId?: string) {
     super(signal => launchChromium(profile, signal));
   }
-  session() { return new ChromiumSession(this.profile, this.email, this.modeId, this.borrow); }
+  session() {
+    const telemetry = emptyTelemetry();
+    return new ChromiumSession(this.profile, this.email, this.modeId, async () => {
+      const first = !this.borrowed;
+      this.borrowed = true;
+      const host = await this.borrow();
+      if (first) telemetry.browserLaunches++;
+      return host;
+    }, telemetry);
+  }
+}
+
+function emptyTelemetry(): BrowserTelemetry {
+  return { browserLaunches: 0, httpRequests: 0, encodedBytes: 0, observedTabs: 0 };
 }
 
 export class ChromiumSession extends HostedPageSession<CdpPipe, ChromiumTab> {
-  constructor(profile: ChromiumProfile, email: string, modeId?: string, borrow?: () => Promise<CdpPipe>) {
-    super(email, modeId, signal => launchChromium(profile, signal), borrow);
+  private metricsEnabled = false;
+  constructor(profile: ChromiumProfile, email: string, modeId?: string, borrow?: () => Promise<CdpPipe>,
+    private readonly telemetry = emptyTelemetry()) {
+    super(email, modeId, async signal => {
+      const host = await launchChromium(profile, signal);
+      telemetry.browserLaunches++;
+      return host;
+    }, borrow);
   }
+  enableMetrics() { this.metricsEnabled = true; }
+  metrics() { return { ...this.telemetry }; }
   protected createTab(pipe: CdpPipe) {
-    return ChromiumTab.create(pipe, { email: this.email, refusal: this.refusal });
+    return ChromiumTab.create(pipe, { email: this.email, refusal: this.refusal }, this.metricsEnabled ? this.telemetry : undefined);
   }
 }
 
