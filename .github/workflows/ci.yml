@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, pios/reliability-warm-browser-v1]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -35,6 +39,11 @@ jobs:
       - name: Test browser gateway
         working-directory: providers/gemini-web2api-go/browser
         run: go test ./...
+
+      - name: Race-check gateway lifecycle (Linux)
+        if: runner.os == 'Linux'
+        working-directory: providers/gemini-web2api-go/browser
+        run: go test -race -run 'TestWarmAccount|TestSequentialColdDriverStarts|TestOptionalDriverTelemetry' ./...
 
       - name: Build rotation sidecar
         run: cargo build --locked --release --manifest-path crates/rotation-core/Cargo.toml --bin rotation-core
